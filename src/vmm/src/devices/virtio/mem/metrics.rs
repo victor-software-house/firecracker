@@ -87,6 +87,8 @@ pub(super) struct VirtioMemDeviceMetrics {
     pub plug_bytes: SharedIncMetric,
     /// Number of Plug operations failed
     pub plug_fails: SharedIncMetric,
+    /// Number of discards failed for a Plug operation
+    pub plug_discard_fails: SharedIncMetric,
     /// Latency of Unplug operations
     pub unplug_agg: LatencyAggregateMetrics,
     /// Number of Unplug operations
