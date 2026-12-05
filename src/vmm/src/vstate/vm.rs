@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -678,6 +679,7 @@ impl KvmVm {
 
         // Need to check this here, as we create the file in the line below
         let file_existed = mem_file_path.exists();
+        let mut merges_into_file = false;
 
         let mut file = OpenOptions::new()
             .write(true)
@@ -706,6 +708,8 @@ impl KvmVm {
             if file_size != expected_size {
                 file.set_len(0)
                     .map_err(|err| MemoryBackingFile("truncate", err))?;
+            } else {
+                merges_into_file = true;
             }
         }
 
@@ -713,7 +717,7 @@ impl KvmVm {
         file.set_len(expected_size)
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
-        self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
+        self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files, merges_into_file)
     }
 
     /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it
@@ -724,6 +728,7 @@ impl KvmVm {
         file: &mut F,
         snapshot_type: SnapshotType,
         sync_snapshot_files: bool,
+        punch_zero_pages: bool,
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::{Memory, MemoryBackingFile};
 
@@ -736,7 +741,11 @@ impl KvmVm {
         let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
 
         match snapshot_type {
-            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
+            // A diff merged into the full memory file punches a hole for each dirty page that
+            // reads as zero, such as a page the guest freed since the last snapshot, so the
+            // file frees that disk space instead of storing the zeros. A separate diff layer
+            // keeps writing them, since a hole there marks a page the layer does not hold.
+            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap, punch_zero_pages),
             SnapshotType::Full => guest_memory.dump(file),
         }
         .map_err(Memory)
@@ -855,7 +864,7 @@ impl KvmVm {
 
 /// A file a memory snapshot is written to. Separate from `File` so tests can inject I/O failures
 /// and guest memory writes during the copy.
-trait MemoryFile: WriteVolatile + Seek + Write {
+trait MemoryFile: WriteVolatile + Seek + Write + AsFd {
     fn sync_all(&self) -> std::io::Result<()>;
 }
 
@@ -992,6 +1001,12 @@ pub(crate) mod tests {
         }
     }
 
+    impl AsFd for TestMemoryFile<'_> {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.file.as_fd()
+        }
+    }
+
     impl MemoryFile for TestMemoryFile<'_> {
         fn sync_all(&self) -> std::io::Result<()> {
             self.check("sync")?;
@@ -1028,13 +1043,13 @@ pub(crate) mod tests {
                     file: TempFile::new().unwrap().into_file(),
                     state: TestMemoryFileState::Fails(fails),
                 };
-                vm.snapshot_memory_to_file(&mut file, snapshot_type, true)
+                vm.snapshot_memory_to_file(&mut file, snapshot_type, true, false)
                     .unwrap_err();
                 assert!(is_dirty(), "{snapshot_type:?}: {fails} failed");
             }
 
             let mut file = TempFile::new().unwrap().into_file();
-            vm.snapshot_memory_to_file(&mut file, snapshot_type, true)
+            vm.snapshot_memory_to_file(&mut file, snapshot_type, true, false)
                 .unwrap();
             assert!(!is_dirty(), "{snapshot_type:?} succeeded");
         }
@@ -1069,7 +1084,7 @@ pub(crate) mod tests {
                     value: 2,
                 },
             };
-            vm.snapshot_memory_to_file(&mut racing_file, snapshot_type, false)
+            vm.snapshot_memory_to_file(&mut racing_file, snapshot_type, false, false)
                 .unwrap();
             file = racing_file.file;
             let is_dirty = vm
@@ -1079,7 +1094,7 @@ pub(crate) mod tests {
             assert!(is_dirty, "{snapshot_type:?}");
 
             file.rewind().unwrap();
-            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false, false)
                 .unwrap();
             let mut byte = [0];
             file.read_exact_at(&mut byte, page_size as u64).unwrap();
