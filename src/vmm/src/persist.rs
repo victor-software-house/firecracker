@@ -176,6 +176,7 @@ pub fn create_snapshot(
         &params.mem_file_path,
         params.snapshot_type,
         params.sync_snapshot_files,
+        params.evict,
     )?;
     // The memory file now holds all of the guest memory, so Diff snapshots can build on it
     vmm.can_create_diff_snapshots = true;
@@ -1031,6 +1032,7 @@ mod tests {
             snapshot_path: snapshot_file.as_path().to_path_buf(),
             mem_file_path: mem_file.as_path().to_path_buf(),
             sync_snapshot_files: false,
+            evict: false,
         };
         let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
             matches!(
